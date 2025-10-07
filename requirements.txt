@@ -5,3 +5,4 @@ python-dotenv
 pillow
 python-multipart
 pydantic
+reportlab

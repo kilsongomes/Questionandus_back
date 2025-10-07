@@ -8,11 +8,18 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Dict, Any
 from pathlib import Path
 from PIL import Image
 from openai import OpenAI
 from dotenv import load_dotenv
+from datetime import datetime
+from reportlab.lib.pagesizes import letter, A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.lib import colors
+import io
 
 # Carrega variáveis do arquivo .env
 load_dotenv()
@@ -62,8 +69,15 @@ Formato sugerido:
 class CorrectionResponse(BaseModel):
     success: bool
     correction: Optional[str] = None
+    pdf_base64: Optional[str] = None  # 🆕 PDF em base64
     error: Optional[str] = None
     request_id: str
+    student_name: Optional[str] = None  # 🆕 Nome do aluno para o PDF
+    timestamp: Optional[str] = None     # 🆕 Data da correção
+
+class CorrectionRequest(BaseModel):
+    student_name: str  # 🆕 Nome do aluno
+    discipline: str    # 🆕 Disciplina
 
 def image_to_base64(image_data: bytes, mime_type: str = None) -> str:
     """Converte imagem para base64 data URL"""
@@ -83,6 +97,94 @@ def get_mime_type(image_data: bytes) -> str:
     except Exception:
         return "image/jpeg"
 
+# Função para gerar PDF da correção
+def generate_correction_pdf(correction_text: str, student_name: str, discipline: str) -> bytes:
+    """Gera um PDF formatado com a correção"""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=0.5*inch)
+    
+    styles = getSampleStyleSheet()
+    
+    # Estilos personalizados
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=16,
+        spaceAfter=12,
+        textColor=colors.HexColor('#2E86AB'),
+        alignment=1  # Center
+    )
+    
+    header_style = ParagraphStyle(
+        'HeaderStyle',
+        parent=styles['Heading2'],
+        fontSize=12,
+        textColor=colors.HexColor('#555555'),
+        spaceAfter=6
+    )
+    
+    content_style = ParagraphStyle(
+        'ContentStyle',
+        parent=styles['Normal'],
+        fontSize=10,
+        spaceAfter=6,
+        leading=14
+    )
+    
+    story = []
+    
+    # Cabeçalho
+    story.append(Paragraph("RELATÓRIO DE CORREÇÃO", title_style))
+    story.append(Spacer(1, 0.1*inch))
+    
+    # Informações do aluno
+    info_data = [
+        ["Aluno:", student_name],
+        ["Disciplina:", discipline],
+        ["Data:", datetime.now().strftime("%d/%m/%Y %H:%M")],
+        ["Corretor:", "Sistema Questionandus IA"]
+    ]
+    
+    info_table = Table(info_data, colWidths=[1.5*inch, 4*inch])
+    info_table.setStyle(TableStyle([
+        ('FONT', (0, 0), (-1, -1), 'Helvetica', 9),
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#F8F9FA')),
+        ('TEXTCOLOR', (0, 0), (-1, -1), colors.black),
+        ('ALIGN', (0, 0), (0, -1), 'RIGHT'),
+        ('ALIGN', (1, 0), (1, -1), 'LEFT'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('BOX', (0, 0), (-1, -1), 1, colors.grey),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.grey),
+    ]))
+    
+    story.append(info_table)
+    story.append(Spacer(1, 0.3*inch))
+    
+    # Conteúdo da correção
+    story.append(Paragraph("CORREÇÃO DETALHADA", header_style))
+    
+    # Processa o texto da correção
+    lines = correction_text.split('\n')
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+            
+        if line.startswith('### '):
+            story.append(Paragraph(f"<b>{line[4:]}</b>", content_style))
+        elif line.startswith('**') and line.endswith('**'):
+            story.append(Paragraph(f"<b>{line[2:-2]}</b>", content_style))
+        elif line.startswith('- '):
+            story.append(Paragraph(f"• {line[2:]}", content_style))
+        else:
+            story.append(Paragraph(line, content_style))
+        
+        story.append(Spacer(1, 0.05*inch))
+    
+    doc.build(story)
+    buffer.seek(0)
+    return buffer.getvalue()
+
 @app.get("/")
 async def root():
     return {
@@ -98,11 +200,17 @@ async def health_check():
     return {"status": "healthy", "service": "corretor-provas"}
 
 @app.post("/corrigir-prova", response_model=CorrectionResponse)
-async def corrigir_prova(file: UploadFile = File(...)):
+async def corrigir_prova(
+    file: UploadFile = File(...),
+    student_name: str = "Aluno",  # 🆕 Parâmetro para nome do aluno
+    discipline: str = "Matemática"  # 🆕 Parâmetro para disciplina
+):
     """
     Endpoint para correção de provas via imagem
     
     - **file**: Imagem da prova a ser corrigida (JPEG, PNG, etc.)
+    - **student_name**: Nome do aluno
+    - **discipline**: Disciplina da prova
     """
     request_id = str(uuid.uuid4())
     
@@ -158,12 +266,19 @@ async def corrigir_prova(file: UploadFile = File(...)):
             temperature=0.0,
         )
 
-        result = completion.choices[0].message.content or "Sem resposta."
+        correction_text = completion.choices[0].message.content or "Sem resposta."
+        
+        # Gera o PDF
+        pdf_data = generate_correction_pdf(correction_text, student_name, discipline)
+        pdf_base64 = base64.b64encode(pdf_data).decode('utf-8')
         
         return CorrectionResponse(
             success=True,
-            correction=result,
-            request_id=request_id
+            correction=correction_text,
+            pdf_base64=pdf_base64,  # Inclui PDF em base64
+            request_id=request_id,
+            student_name=student_name,
+            timestamp=datetime.now().isoformat()
         )
         
     except Exception as e:
@@ -176,16 +291,13 @@ async def corrigir_prova(file: UploadFile = File(...)):
             }
         )
 
-
 if __name__ == "__main__":
-    
-    
     # Configurações do servidor
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", 8000))
     
-    print(f"🚀 Iniciando Corretor de Provas API em http://{host}:{port}")
-    print(f"📚 Documentação disponível em http://{host}:{port}/docs")
+    print(f"🚀 Iniciando Corretor de Provas API em http://localhost{host}:{port}")
+    print(f"📚 Documentação disponível em http://localhost{host}:{port}/docs")
     
     uvicorn.run(
         app, 
