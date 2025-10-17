@@ -100,6 +100,8 @@ def get_mime_type(image_data: bytes) -> str:
 # Função para gerar PDF da correção
 def generate_correction_pdf(correction_text: str, student_name: str, discipline: str) -> bytes:
     """Gera um PDF formatado com a correção"""
+    print(f"📄 Gerando PDF para {student_name} - {discipline}")
+
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=0.5*inch)
     
@@ -183,7 +185,17 @@ def generate_correction_pdf(correction_text: str, student_name: str, discipline:
     
     doc.build(story)
     buffer.seek(0)
-    return buffer.getvalue()
+    pdf_data = buffer.getvalue()
+    
+    print(f"✅ PDF gerado com sucesso! Tamanho: {len(pdf_data)} bytes")
+
+    # 🎯 VERIFICA SE O PDF TEM CONTEÚDO
+    if len(pdf_data) == 0:
+        print("❌ ATENÇÃO: PDF gerado está vazio!")
+    else:
+        print(f"📊 PDF tem {len(pdf_data)} bytes")
+        
+    return pdf_data
 
 @app.get("/")
 async def root():
@@ -200,26 +212,24 @@ async def health_check():
     return {"status": "healthy", "service": "corretor-provas"}
 
 @app.post("/corrigir-prova", response_model=CorrectionResponse)
-async def corrigir_prova(
-    file: UploadFile = File(...),
-    student_name: str = "Aluno",  # 🆕 Parâmetro para nome do aluno
-    discipline: str = "Matemática"  # 🆕 Parâmetro para disciplina
-):
+async def corrigir_prova(file: UploadFile = File(...)):
     """
     Endpoint para correção de provas via imagem
-    
-    - **file**: Imagem da prova a ser corrigida (JPEG, PNG, etc.)
-    - **student_name**: Nome do aluno
-    - **discipline**: Disciplina da prova
     """
     request_id = str(uuid.uuid4())
     
+    print(f"🎯 RECEBENDO REQUEST {request_id}")
+    print(f"📁 Arquivo: {file.filename}")
+    print(f"📊 Content-Type: {file.content_type}")
+
     # Validações iniciais
-    if not file.content_type.startswith('image/'):
+    if not file.content_type or not file.content_type.startswith('image/'):
+        print(f"❌ Validação falhou: arquivo não é imagem")
         raise HTTPException(status_code=400, detail="Arquivo deve ser uma imagem")
-    
+
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
+        print("❌ OPENAI_API_KEY não configurada")
         return JSONResponse(
             status_code=500,
             content={
@@ -231,9 +241,12 @@ async def corrigir_prova(
     
     try:
         # Lê a imagem
+        print("📥 Lendo imagem...")
         image_data = await file.read()
+        print(f"📏 Tamanho da imagem: {len(image_data)} bytes")
         
         if len(image_data) == 0:
+            print("❌ Arquivo de imagem vazio")
             return JSONResponse(
                 status_code=400,
                 content={
@@ -244,13 +257,17 @@ async def corrigir_prova(
             )
         
         # Converte para base64
+        print("🔄 Convertendo para base64...")
         mime_type = get_mime_type(image_data)
         data_url = image_to_base64(image_data, mime_type)
-        
+        print("✅ Conversão para base64 concluída")
+
         # Inicializa cliente OpenAI
+        print("🔌 Conectando com OpenAI...")
         client = OpenAI(api_key=api_key)
         
         # Envia para correção
+        print("🚀 Enviando para OpenAI GPT-4...")
         completion = client.chat.completions.create(
             model="gpt-4o",
             messages=[
@@ -266,22 +283,29 @@ async def corrigir_prova(
             temperature=0.0,
         )
 
-        correction_text = completion.choices[0].message.content or "Sem resposta."
+        print("✅ Resposta recebida da OpenAI")
+        result = completion.choices[0].message.content or "Sem resposta."
         
         # Gera o PDF
-        pdf_data = generate_correction_pdf(correction_text, student_name, discipline)
+        print("📄 Gerando PDF...")
+        pdf_data = generate_correction_pdf(result, "Aluno", "Matemática")
         pdf_base64 = base64.b64encode(pdf_data).decode('utf-8')
+        print("✅ PDF gerado com sucesso")
         
         return CorrectionResponse(
             success=True,
-            correction=correction_text,
-            pdf_base64=pdf_base64,  # Inclui PDF em base64
+            correction=result,
+            pdf_base64=pdf_base64,
             request_id=request_id,
-            student_name=student_name,
+            student_name="Aluno",
             timestamp=datetime.now().isoformat()
         )
         
     except Exception as e:
+        print(f"❌ ERRO INTERNO: {str(e)}")
+        import traceback
+        print(f"📋 Stack trace: {traceback.format_exc()}")
+        
         return JSONResponse(
             status_code=500,
             content={
@@ -290,14 +314,14 @@ async def corrigir_prova(
                 "request_id": request_id
             }
         )
-
+    
 if __name__ == "__main__":
     # Configurações do servidor
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", 8000))
     
-    print(f"🚀 Iniciando Corretor de Provas API em http://localhost{host}:{port}")
-    print(f"📚 Documentação disponível em http://localhost{host}:{port}/docs")
+    print(f"🚀 Iniciando Corretor de Provas API em http://localhost:{port}")
+    print(f"📚 Documentação disponível em http://localhost:{port}/docs")
     
     uvicorn.run(
         app, 
