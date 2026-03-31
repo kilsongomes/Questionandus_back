@@ -1,5 +1,6 @@
 # Ignora ambientes virtuais
 venv/
+.venv/
 .env
 
 # Arquivos do Python
