@@ -9,17 +9,11 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import Optional, Dict, Any
+from typing import Optional
 from PIL import Image
 from openai import OpenAI
 from dotenv import load_dotenv
 from datetime import datetime
-from reportlab.lib.pagesizes import A4
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch
-from reportlab.lib import colors
-import io
 import json
 
 # Carrega variáveis do arquivo .env
@@ -47,6 +41,60 @@ SYSTEM_PROMPT = """Você é um corretor de provas de alta precisão.
 - Para cada questão, identifique: enunciado, alternativa(s) do aluno (se houver), resolução do aluno (se houver) e a sua correção com justificativa clara.
 - Se não houver resposta do aluno, proponha uma correção/modelo de solução.
 - Utilize matemática em Markdown (LaTeX inline entre $...$).
+- A nota deve ser 1 para respostas corretas, 0.5 para respostas parcialmente corretas e 0 para respostas incorretas ou ausentes.
+- Considere uma resposta parcialmente correta (nota 0.5) quando houver evidência clara de entendimento, mas com falhas relevantes. Use os seguintes critérios:
+
+  1. Acerto conceitual com erro de execução:
+     - O aluno demonstra entender o conceito principal, mas comete erros de cálculo, álgebra, sintaxe ou detalhe operacional.
+
+  2. Caminho correto, mas incompleto:
+     - O aluno inicia corretamente a resolução, mas não finaliza ou omite etapas essenciais para chegar à resposta final.
+
+  3. Resposta correta sem justificativa suficiente:
+     - O aluno apresenta a resposta correta, mas sem explicar o raciocínio quando a justificativa é exigida.
+
+  4. Resolução com mistura de acertos e erros:
+     - Parte da lógica está correta, mas há trechos incorretos que comprometem parcialmente o resultado.
+
+  5. Interpretação parcialmente correta do enunciado:
+     - O aluno entende parte do problema, mas erra na leitura ou ignora alguma condição importante.
+
+- NÃO considere parcialmente correta quando:
+  - A resposta estiver totalmente incorreta sem evidência de raciocínio válido.
+  - O aluno não responder (null).
+  - O erro for conceitual fundamental que invalida toda a solução.
+
+- Ao atribuir 0.5, explique obrigatoriamente:
+  - O que o aluno acertou
+  - Onde ocorreu o erro
+  - O que faltou para atingir a resposta completamente correta
+
+- Quando a resposta do aluno for representada de forma gráfica (ex: círculos, traços, рисquinhos, bolinhas, marcas, dedos desenhados ou qualquer outro tipo de contagem visual), você DEVE:
+
+  1. Interpretar a quantidade representada visualmente.
+  2. Converter essa quantidade para um valor numérico inteiro.
+  3. Preencher o campo "resposta_aluno" APENAS com o número correspondente.
+
+- NÃO descreva o desenho no campo "resposta_aluno".
+- NÃO utilize textos como "(desenho de 9 círculos)", "(9 bolinhas)", "(traços)", etc.
+
+- A descrição do que o aluno fez deve aparecer apenas no campo "correcao" ou "comentario", se necessário.
+
+Exemplos de comportamento esperado:
+
+Entrada visual:
+- 9 círculos desenhados → resposta_aluno = "9"
+- 7 traços → resposta_aluno = "7"
+- 5 bolinhas → resposta_aluno = "5"
+
+Saída correta:
+"resposta_aluno": "9"
+
+Saída incorreta (NÃO FAZER):
+"resposta_aluno": "(desenho de 9 círculos)"
+
+- Caso não seja possível interpretar a quantidade com segurança, use null.
+- Sempre priorize interpretar a intenção matemática do aluno, mesmo que a resposta esteja em formato não textual.
 - Ao final, dê um resumo com: acertos, erros, pontos fortes, pontos a melhorar.
 """
 
@@ -90,25 +138,6 @@ Regras:
 """
 
 
-'''USER_PROMPT = """Corrija detalhadamente as questões que aparecem na imagem.
-Se encontrar múltiplas questões, numere-as .
-Formato sugerido:
-
-# Questão N
-**Enunciado(extraído): ** ...
-**Resposta do aluno(se houver): ** ...
-**Correção & Comentários: ** ...
-**Gabarito / Solução esperada: ** ...
-**Nota(0-1 ou 0-10, escolha um critério e seja consistente): ** ...
-
-# Resumo final
-- Total de questões: X
-- Acertos: Y
-- Erros: Z
-- Observações gerais: ...
-"""'''
-
-
 class NotaEnum(float, Enum):
     ERRADA = 0.0
     PARCIAL = 0.5
@@ -140,8 +169,7 @@ class CorrecaoEstruturada(BaseModel):
 
 class CorrectionResponse(BaseModel):
     success: bool
-    correction: Optional[Dict[str, Any]] = None
-    # pdf_base64: Optional[str] = None  # 🆕 PDF em base64
+    correction: Optional[CorrecaoEstruturada] = None
     error: Optional[str] = None
     request_id: str
     student_name: Optional[str] = None  # 🆕 Nome do aluno para o PDF
@@ -171,108 +199,6 @@ def get_mime_type(image_data: bytes) -> str:
         return f"image/{format_lower}"
     except Exception:
         return "image/jpeg"
-
-# Função para gerar PDF da correção
-
-
-def generate_correction_pdf(correction_text: str, student_name: str, discipline: str) -> bytes:
-    """Gera um PDF formatado com a correção"""
-    print(f"📄 Gerando PDF para {student_name} - {discipline}")
-
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=0.5*inch)
-
-    styles = getSampleStyleSheet()
-
-    # Estilos personalizados
-    title_style = ParagraphStyle(
-        'CustomTitle',
-        parent=styles['Heading1'],
-        fontSize=16,
-        spaceAfter=12,
-        textColor=colors.HexColor('#2E86AB'),
-        alignment=1  # Center
-    )
-
-    header_style = ParagraphStyle(
-        'HeaderStyle',
-        parent=styles['Heading2'],
-        fontSize=12,
-        textColor=colors.HexColor('#555555'),
-        spaceAfter=6
-    )
-
-    content_style = ParagraphStyle(
-        'ContentStyle',
-        parent=styles['Normal'],
-        fontSize=10,
-        spaceAfter=6,
-        leading=14
-    )
-
-    story = []
-
-    # Cabeçalho
-    story.append(Paragraph("RELATÓRIO DE CORREÇÃO", title_style))
-    story.append(Spacer(1, 0.1*inch))
-
-    # Informações do aluno
-    info_data = [
-        ["Aluno:", student_name],
-        ["Disciplina:", discipline],
-        ["Data:", datetime.now().strftime("%d/%m/%Y %H:%M")],
-        ["Corretor:", "Sistema Questionandus IA"]
-    ]
-
-    info_table = Table(info_data, colWidths=[1.5*inch, 4*inch])
-    info_table.setStyle(TableStyle([
-        ('FONT', (0, 0), (-1, -1), 'Helvetica', 9),
-        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#F8F9FA')),
-        ('TEXTCOLOR', (0, 0), (-1, -1), colors.black),
-        ('ALIGN', (0, 0), (0, -1), 'RIGHT'),
-        ('ALIGN', (1, 0), (1, -1), 'LEFT'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('BOX', (0, 0), (-1, -1), 1, colors.grey),
-        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.grey),
-    ]))
-
-    story.append(info_table)
-    story.append(Spacer(1, 0.3*inch))
-
-    # Conteúdo da correção
-    story.append(Paragraph("CORREÇÃO DETALHADA", header_style))
-
-    # Processa o texto da correção
-    lines = correction_text.split('\n')
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-
-        if line.startswith('### '):
-            story.append(Paragraph(f"<b>{line[4:]}</b>", content_style))
-        elif line.startswith('**') and line.endswith('**'):
-            story.append(Paragraph(f"<b>{line[2:-2]}</b>", content_style))
-        elif line.startswith('- '):
-            story.append(Paragraph(f"• {line[2:]}", content_style))
-        else:
-            story.append(Paragraph(line, content_style))
-
-        story.append(Spacer(1, 0.05*inch))
-
-    doc.build(story)
-    buffer.seek(0)
-    pdf_data = buffer.getvalue()
-
-    print(f"✅ PDF gerado com sucesso! Tamanho: {len(pdf_data)} bytes")
-
-    # 🎯 VERIFICA SE O PDF TEM CONTEÚDO
-    if len(pdf_data) == 0:
-        print("❌ ATENÇÃO: PDF gerado está vazio!")
-    else:
-        print(f"📊 PDF tem {len(pdf_data)} bytes")
-
-    return pdf_data
 
 
 @app.get("/")
@@ -351,7 +277,61 @@ async def corrigir_prova(file: UploadFile = File(...)):
         print("🚀 Enviando para OpenAI GPT-4...")
         completion = client.chat.completions.create(
             model="gpt-4o",
-            response_format={"type": "json_object"},
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "correcao_prova",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "questoes": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "numero": {"type": "integer"},
+                                        "enunciado": {"type": "string"},
+                                        "resposta_aluno": {"type": ["string", "null"]},
+                                        "correcao": {"type": "string"},
+                                        "comentario": {"type": "string"},
+                                        "gabarito": {"type": "string"},
+                                        "nota": {
+                                            "type": "number",
+                                            "enum": [0, 0.5, 1]
+                                        }
+                                    },
+                                    "required": [
+                                        "numero",
+                                        "enunciado",
+                                        "correcao",
+                                        "comentario",
+                                        "gabarito",
+                                        "nota"
+                                    ]
+                                }
+                            },
+                            "resumo": {
+                                "type": "object",
+                                "properties": {
+                                    "total": {"type": "integer"},
+                                    "acertos": {"type": "integer"},
+                                    "parciais": {"type": "integer"},
+                                    "erros": {"type": "integer"},
+                                    "observacoes": {"type": "string"}
+                                },
+                                "required": [
+                                    "total",
+                                    "acertos",
+                                    "parciais",
+                                    "erros",
+                                    "observacoes"
+                                ]
+                            }
+                        },
+                        "required": ["questoes", "resumo"]
+                    }
+                }
+            },
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
@@ -368,17 +348,11 @@ async def corrigir_prova(file: UploadFile = File(...)):
         print("✅ Resposta recebida da OpenAI")
         result = completion.choices[0].message.content or "Sem resposta."
         result_json = json.loads(result)  # Tenta parsear o JSON para validação
-
-        # Gera o PDF
-        # print("📄 Gerando PDF...")
-        # pdf_data = generate_correction_pdf(result, "Aluno", "Matemática")
-        # pdf_base64 = base64.b64encode(pdf_data).decode('utf-8')
-        print("✅ PDF gerado com sucesso")
+        correcao_obj = CorrecaoEstruturada(**result_json)
 
         return CorrectionResponse(
             success=True,
-            correction=result_json,
-            # pdf_base64=pdf_base64,
+            correction=correcao_obj,
             request_id=request_id,
             student_name="Aluno",
             timestamp=datetime.now().isoformat()
